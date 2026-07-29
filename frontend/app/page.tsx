@@ -10,8 +10,11 @@ interface Subscription {
 }
 
 export default function Home() {
-  // Uses port 8000 for backend REST API requests
-  const API_URL = 'http://localhost:8000/subscriptions';
+  // Dynamically routes to port 8000 regardless of which frontend port (3000, 3001, etc.) Codespaces assigns
+  const API_URL =
+    typeof window !== 'undefined' && window.location.hostname.includes('github.dev')
+      ? `https://${window.location.hostname.replace(/-\d+\.app\.github\.dev$/, '-8000.app.github.dev')}/subscriptions`
+      : 'http://localhost:8000/subscriptions';
 
   // React state definitions
   const [subscriptions, setSubscriptions] = useState<Subscription[]>([]);
@@ -29,7 +32,7 @@ export default function Home() {
 
   const fetchSubscriptions = async () => {
     try {
-      const res = await fetch(`${API_URL}/`);
+      const res = await fetch(API_URL);
       if (res.ok) {
         const data = await res.json();
         setSubscriptions(data);
@@ -62,7 +65,7 @@ export default function Home() {
         });
       } else {
         // Create new subscription (POST)
-        res = await fetch(`${API_URL}/`, {
+        res = await fetch(API_URL, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify(payload),
@@ -78,7 +81,7 @@ export default function Home() {
       }
     } catch (err) {
       console.error(err);
-      setStatusMessage('Network error. Ensure backend server is running on port 8000.');
+      setStatusMessage('Connection error. Ensure backend server is running and port 8000 is Public.');
     } finally {
       setIsSubmitting(false);
     }
