@@ -1,0 +1,14 @@
+{
+  "name": "SubWise Environment",
+  "portsAttributes": {
+    "3000": {
+      "label": "Frontend",
+      "onAutoForward": "openBrowser",
+      "visibility": "public"
+    },
+    "8000": {
+      "label": "Backend",
+      "visibility": "public"
+    }
+  }
+}
