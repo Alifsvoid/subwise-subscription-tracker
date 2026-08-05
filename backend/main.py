@@ -13,6 +13,8 @@ from sqlalchemy.orm import declarative_base, sessionmaker, Session, relationship
 from passlib.context import CryptContext
 from jose import JWTError, jwt
 from apscheduler.schedulers.background import BackgroundScheduler
+from fastapi import FastAPI, HTTPException, Depends, status
+from fastapi.middleware.cors import CORSMiddleware
 
 # --- CONFIGURATION ---
 SECRET_KEY = "SUPER_SECRET_SUBWISE_KEY_CHANGE_THIS_IN_PROD"
@@ -129,7 +131,7 @@ app = FastAPI()
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["*"],
-    allow_credentials=True,
+    allow_credentials=False,
     allow_methods=["*"],
     allow_headers=["*"],
 )
