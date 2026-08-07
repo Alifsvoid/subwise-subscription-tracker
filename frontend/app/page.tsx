@@ -13,7 +13,7 @@ interface Subscription {
   name: string;
   category: string;
   price: number;
-  renewal_date: string;
+  next_billing_date: string;
 }
 
 const COLORS = ['#6366F1', '#10B981', '#F59E0B', '#EF4444', '#8B5CF6', '#EC4899'];
@@ -55,7 +55,7 @@ export default function Dashboard() {
       name,
       category,
       price: parseFloat(price),
-      renewal_date: renewalDate,
+      next_billing_date: renewalDate, // Key match for FastAPI backend
     };
 
     try {
@@ -122,6 +122,7 @@ export default function Dashboard() {
 
   // Renewal Urgency Calculator
   const getUrgencyBadge = (dateStr: string) => {
+    if (!dateStr) return null;
     const today = new Date();
     const renewal = new Date(dateStr);
     const diffTime = renewal.getTime() - today.getTime();
@@ -136,8 +137,8 @@ export default function Dashboard() {
   // CSV Export
   const exportToCSV = () => {
     if (subscriptions.length === 0) return;
-    const headers = "Name,Category,Price ($),Renewal Date\n";
-    const rows = subscriptions.map(s => `"${s.name}","${s.category}",${s.price},"${s.renewal_date}"`).join("\n");
+    const headers = "Name,Category,Price ($),Next Billing Date\n";
+    const rows = subscriptions.map(s => `"${s.name}","${s.category}",${s.price},"${s.next_billing_date}"`).join("\n");
     const blob = new Blob([headers + rows], { type: "text/csv;charset=utf-8;" });
     const url = URL.createObjectURL(blob);
     const a = document.createElement("a");
@@ -363,8 +364,8 @@ export default function Dashboard() {
                     <td className="py-3.5 px-4 font-medium text-white">{sub.name}</td>
                     <td className="py-3.5 px-4 text-slate-400">{sub.category}</td>
                     <td className="py-3.5 px-4 font-semibold text-slate-100">${sub.price.toFixed(2)}</td>
-                    <td className="py-3.5 px-4 text-slate-400">{sub.renewal_date}</td>
-                    <td className="py-3.5 px-4">{getUrgencyBadge(sub.renewal_date)}</td>
+                    <td className="py-3.5 px-4 text-slate-400">{sub.next_billing_date}</td>
+                    <td className="py-3.5 px-4">{getUrgencyBadge(sub.next_billing_date)}</td>
                     <td className="py-3.5 px-4 text-right">
                       <button
                         onClick={() => handleDelete(sub.id)}
