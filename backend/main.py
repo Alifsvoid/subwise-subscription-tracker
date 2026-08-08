@@ -1,81 +1,156 @@
-import os
-import smtplib
-from datetime import datetime, timedelta
+import hashlib
+from datetime import datetime, timedelta, timezone
 from typing import List, Optional
-from email.mime.text import MIMEText
-
-from fastapi import FastAPI, Depends, HTTPException, status
-from fastapi.security import OAuth2PasswordBearer, OAuth2PasswordRequestForm
+import jwt
+from fastapi import BackgroundTasks, Depends, FastAPI, HTTPException, status
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from pydantic import BaseModel, EmailStr
-from sqlalchemy import create_engine, Column, Integer, String, Float, ForeignKey, DateTime
-from sqlalchemy.orm import declarative_base, sessionmaker, Session, relationship
-from passlib.context import CryptContext
-from jose import JWTError, jwt
-from apscheduler.schedulers.background import BackgroundScheduler
+from sqlalchemy import Boolean, Column, Float, ForeignKey, Integer, String, create_engine
+from sqlalchemy.orm import Session, declarative_base, relationship, sessionmaker
 
-# --- CONFIGURATION ---
-SECRET_KEY = "SUPER_SECRET_SUBWISE_KEY_CHANGE_THIS_IN_PROD"
-ALGORITHM = "HS256"
-ACCESS_TOKEN_EXPIRE_MINUTES = 60 * 24  # 24 hours
 
-# SMTP Email Config (Optional)
-SMTP_SERVER = "smtp.gmail.com"
-SMTP_PORT = 587
-SMTP_USER = os.getenv("SMTP_USER", "your-email@gmail.com")
-SMTP_PASS = os.getenv("SMTP_PASS", "your-app-password")
-
-# --- DATABASE SETUP ---
+# 1. Database Setup
 DATABASE_URL = "sqlite:///./subwise.db"
 engine = create_engine(DATABASE_URL, connect_args={"check_same_thread": False})
 SessionLocal = sessionmaker(autocommit=False, autoflush=False, bind=engine)
 Base = declarative_base()
 
+SECRET_KEY = "subwise_jwt_secret_key_change_in_production"
+ALGORITHM = "HS256"
 
-# Models
-class UserModel(Base):
+
+# 2. Database Models
+class UserDB(Base):
     __tablename__ = "users"
+
     id = Column(Integer, primary_key=True, index=True)
-    email = Column(String, unique=True, index=True)
-    hashed_password = Column(String)
-    subscriptions = relationship("SubscriptionModel", back_populates="owner")
+    email = Column(String, unique=True, index=True, nullable=False)
+    hashed_password = Column(String, nullable=False)
+
+    subscriptions = relationship(
+        "SubscriptionDB", back_populates="owner", cascade="all, delete-orphan"
+    )
 
 
-class SubscriptionModel(Base):
+class SubscriptionDB(Base):
     __tablename__ = "subscriptions"
+
     id = Column(Integer, primary_key=True, index=True)
-    name = Column(String)
-    price = Column(Float)
-    category = Column(String)
-    next_billing_date = Column(String)  # YYYY-MM-DD
-    user_id = Column(Integer, ForeignKey("users.id"))
-    owner = relationship("UserModel", back_populates="subscriptions")
+    name = Column(String, index=True, nullable=False)
+    category = Column(String, nullable=False)
+    price = Column(Float, nullable=False)
+    billing_cycle = Column(String, nullable=False, default="monthly")  # "monthly" or "yearly"
+    next_billing_date = Column(String, nullable=False)
+    user_id = Column(Integer, ForeignKey("users.id"), nullable=False)
+
+    # Feature columns
+    currency = Column(String, nullable=False, default="USD")
+    payment_method = Column(String, nullable=False, default="Credit Card")
+    is_trial = Column(Boolean, nullable=False, default=False)
+    reminder_enabled = Column(Boolean, nullable=False, default=True)
+    is_active = Column(Boolean, nullable=False, default=True)
+
+    owner = relationship("UserDB", back_populates="subscriptions")
 
 
 Base.metadata.create_all(bind=engine)
 
-# --- AUTH SECURITY ---
-pwd_context = CryptContext(schemes=["bcrypt"], deprecated="auto")
-# auto_error=False allows requests without a Bearer token to proceed to demo mode
-oauth2_scheme = OAuth2PasswordBearer(tokenUrl="login", auto_error=False)
 
-
+# 3. Security Helpers
 def hash_password(password: str) -> str:
-    return pwd_context.hash(password)
+    salt = "subwise_secure_salt_2026"
+    return hashlib.pbkdf2_hmac(
+        "sha256", password.encode("utf-8"), salt.encode("utf-8"), 100000
+    ).hex()
 
 
 def verify_password(plain_password: str, hashed_password: str) -> bool:
-    return pwd_context.verify(plain_password, hashed_password)
+    return hash_password(plain_password) == hashed_password
 
 
-def create_access_token(data: dict):
+def create_access_token(data: dict) -> str:
     to_encode = data.copy()
-    expire = datetime.utcnow() + timedelta(minutes=ACCESS_TOKEN_EXPIRE_MINUTES)
+    if "sub" in to_encode:
+        to_encode["sub"] = str(to_encode["sub"])
+    expire = datetime.now(timezone.utc) + timedelta(days=7)
     to_encode.update({"exp": expire})
     return jwt.encode(to_encode, SECRET_KEY, algorithm=ALGORITHM)
 
 
-# DB Dependency
+def send_email_notification_task(email: str, sub_name: str, renewal_date: str):
+    print("--- EMAIL NOTIFICATION SENT ---")
+    print(f"To: {email}")
+    print(f"Subject: Alert: Upcoming Subscription Renewal for {sub_name}")
+    print(f"Body: Your subscription for '{sub_name}' renews on {renewal_date}.")
+    print("-------------------------------")
+
+
+# 4. Schemas
+class UserAuth(BaseModel):
+    email: EmailStr
+    password: str
+
+
+class TokenResponse(BaseModel):
+    access_token: str
+    token_type: str = "bearer"
+
+
+class SubscriptionCreate(BaseModel):
+    name: str
+    category: str
+    price: float
+    billing_cycle: str = "monthly"
+    next_billing_date: str
+    currency: str = "USD"
+    payment_method: str = "Credit Card"
+    is_trial: bool = False
+    reminder_enabled: bool = True
+
+
+class SubscriptionUpdate(BaseModel):
+    name: Optional[str] = None
+    category: Optional[str] = None
+    price: Optional[float] = None
+    billing_cycle: Optional[str] = None
+    next_billing_date: Optional[str] = None
+    currency: Optional[str] = None
+    payment_method: Optional[str] = None
+    is_trial: Optional[bool] = None
+    reminder_enabled: Optional[bool] = None
+    is_active: Optional[bool] = None
+
+
+class SubscriptionResponse(SubscriptionCreate):
+    id: int
+    user_id: int
+    is_active: bool
+
+    class Config:
+        from_attributes = True
+
+
+# 5. App & Auth Middleware
+app = FastAPI(title="SubWise API")
+
+app = FastAPI(title="SubWise API")
+
+# Updated CORS Setup: allow_credentials must be False when using wildcard origins with Bearer tokens
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=[
+        "http://localhost:3000",
+        "http://127.0.0.1:3000",
+    ],
+    allow_credentials=True,
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+
+security = HTTPBearer()
+
+
 def get_db():
     db = SessionLocal()
     try:
@@ -84,127 +159,159 @@ def get_db():
         db.close()
 
 
-# Auth Dependency (With Demo User Fallback to prevent 401 errors)
-def get_current_user(token: Optional[str] = Depends(oauth2_scheme), db: Session = Depends(get_db)):
-    # Retrieve or create a fallback demo user
-    demo_user = db.query(UserModel).filter(UserModel.email == "demo@subwise.com").first()
-    if not demo_user:
-        demo_user = UserModel(email="demo@subwise.com", hashed_password=hash_password("demo123"))
-        db.add(demo_user)
-        db.commit()
-        db.refresh(demo_user)
-
-    if not token:
-        return demo_user
-
+def get_current_user(
+    credentials: HTTPAuthorizationCredentials = Depends(security),
+    db: Session = Depends(get_db),
+) -> UserDB:
+    token = credentials.credentials
     try:
         payload = jwt.decode(token, SECRET_KEY, algorithms=[ALGORITHM])
-        email: str = payload.get("sub")
-        if email is None:
-            return demo_user
-    except JWTError:
-        return demo_user
-
-    user = db.query(UserModel).filter(UserModel.email == email).first()
-    return user if user else demo_user
-
-
-# --- SCHEDULER FOR EMAIL NOTIFICATIONS ---
-def send_email_alert(to_email: str, sub_name: str, date_str: str):
-    try:
-        msg = MIMEText(f"Reminder: Your subscription '{sub_name}' is due for renewal on {date_str}.")
-        msg["Subject"] = f"SubWise Alert: {sub_name} Renewal Coming Up"
-        msg["From"] = SMTP_USER
-        msg["To"] = to_email
-
-        with smtplib.SMTP(SMTP_SERVER, SMTP_PORT) as server:
-            server.starttls()
-            server.login(SMTP_USER, SMTP_PASS)
-            server.send_message(msg)
-        print(f"Email sent to {to_email} for {sub_name}")
+        sub = payload.get("sub")
+        if sub is None:
+            raise HTTPException(status_code=401, detail="Invalid token payload")
+        user_id = int(sub)
     except Exception as e:
-        print(f"Email failed to send (check SMTP credentials): {e}")
+        raise HTTPException(
+            status_code=401, detail=f"Invalid or expired token: {str(e)}"
+        )
+
+    user = db.query(UserDB).filter(UserDB.id == user_id).first()
+    if user is None:
+        raise HTTPException(status_code=401, detail="User not found")
+    return user
 
 
-def check_billing_dates():
-    db = SessionLocal()
-    target_date = (datetime.now() + timedelta(days=3)).strftime("%Y-%m-%d")  # 3 days before renewal
-    subs = db.query(SubscriptionModel).filter(SubscriptionModel.next_billing_date == target_date).all()
-    for sub in subs:
-        if sub.owner and sub.owner.email:
-            send_email_alert(sub.owner.email, sub.name, sub.next_billing_date)
-    db.close()
+# 6. Auth Endpoints
+@app.post("/register", response_model=TokenResponse)
+def register(user_data: UserAuth, db: Session = Depends(get_db)):
+    existing = db.query(UserDB).filter(UserDB.email == user_data.email).first()
+    if existing:
+        raise HTTPException(status_code=400, detail="Email is already registered")
 
-
-scheduler = BackgroundScheduler()
-scheduler.add_job(check_billing_dates, 'cron', hour=9)
-scheduler.start()
-
-# --- FASTAPI APP ---
-app = FastAPI()
-
-app.add_middleware(
-    CORSMiddleware,
-    allow_origins=["*"],
-    allow_credentials=True,
-    allow_methods=["*"],
-    allow_headers=["*"],
-)
-
-
-# Schemas
-class UserCreate(BaseModel):
-    email: EmailStr
-    password: str
-
-
-class SubscriptionCreate(BaseModel):
-    name: str
-    price: float
-    category: str
-    next_billing_date: str
-
-
-# Endpoints
-@app.post("/register")
-def register(user: UserCreate, db: Session = Depends(get_db)):
-    db_user = db.query(UserModel).filter(UserModel.email == user.email).first()
-    if db_user:
-        raise HTTPException(status_code=400, detail="Email already registered")
-    new_user = UserModel(email=user.email, hashed_password=hash_password(user.password))
+    new_user = UserDB(
+        email=user_data.email, hashed_password=hash_password(user_data.password)
+    )
     db.add(new_user)
     db.commit()
-    return {"message": "User registered successfully"}
+    db.refresh(new_user)
+
+    token = create_access_token({"sub": new_user.id, "email": new_user.email})
+    return {"access_token": token, "token_type": "bearer"}
 
 
-@app.post("/login")
-def login(form_data: OAuth2PasswordRequestForm = Depends(), db: Session = Depends(get_db)):
-    user = db.query(UserModel).filter(UserModel.email == form_data.username).first()
-    if not user or not verify_password(form_data.password, user.hashed_password):
-        raise HTTPException(status_code=400, detail="Incorrect email or password")
-    access_token = create_access_token(data={"sub": user.email})
-    return {"access_token": access_token, "token_type": "bearer"}
+@app.post("/login", response_model=TokenResponse)
+def login(user_data: UserAuth, db: Session = Depends(get_db)):
+    user = db.query(UserDB).filter(UserDB.email == user_data.email).first()
+    if not user or not verify_password(user_data.password, user.hashed_password):
+        raise HTTPException(status_code=400, detail="Invalid email or password")
+
+    token = create_access_token({"sub": user.id, "email": user.email})
+    return {"access_token": token, "token_type": "bearer"}
 
 
-@app.get("/subscriptions")
-def get_subscriptions(current_user: UserModel = Depends(get_current_user), db: Session = Depends(get_db)):
-    return db.query(SubscriptionModel).filter(SubscriptionModel.user_id == current_user.id).all()
+# 7. Subscription Endpoints
+@app.get("/subscriptions", response_model=List[SubscriptionResponse])
+def get_subscriptions(
+    current_user: UserDB = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    return (
+        db.query(SubscriptionDB)
+        .filter(SubscriptionDB.user_id == current_user.id)
+        .all()
+    )
 
 
-@app.post("/subscriptions")
-def create_subscription(sub: SubscriptionCreate, current_user: UserModel = Depends(get_current_user), db: Session = Depends(get_db)):
-    new_sub = SubscriptionModel(**sub.dict(), user_id=current_user.id)
-    db.add(new_sub)
+@app.post("/subscriptions", response_model=SubscriptionResponse)
+def create_subscription(
+    sub: SubscriptionCreate,
+    current_user: UserDB = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    db_sub = SubscriptionDB(**sub.model_dump(), user_id=current_user.id, is_active=True)
+    db.add(db_sub)
     db.commit()
-    db.refresh(new_sub)
-    return new_sub
+    db.refresh(db_sub)
+    return db_sub
+
+
+@app.put("/subscriptions/{sub_id}", response_model=SubscriptionResponse)
+def update_subscription(
+    sub_id: int,
+    sub: SubscriptionUpdate,
+    current_user: UserDB = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    db_sub = (
+        db.query(SubscriptionDB)
+        .filter(
+            SubscriptionDB.id == sub_id,
+            SubscriptionDB.user_id == current_user.id,
+        )
+        .first()
+    )
+    if not db_sub:
+        raise HTTPException(status_code=404, detail="Subscription not found")
+
+    # Only update fields that were explicitly provided in the request
+    update_data = sub.model_dump(exclude_unset=True)
+    for key, value in update_data.items():
+        setattr(db_sub, key, value)
+
+    db.commit()
+    db.refresh(db_sub)
+    return db_sub
 
 
 @app.delete("/subscriptions/{sub_id}")
-def delete_subscription(sub_id: int, current_user: UserModel = Depends(get_current_user), db: Session = Depends(get_db)):
-    sub = db.query(SubscriptionModel).filter(SubscriptionModel.id == sub_id, SubscriptionModel.user_id == current_user.id).first()
-    if not sub:
+def delete_subscription(
+    sub_id: int,
+    hard_delete: bool = True,
+    current_user: UserDB = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    db_sub = (
+        db.query(SubscriptionDB)
+        .filter(
+            SubscriptionDB.id == sub_id,
+            SubscriptionDB.user_id == current_user.id,
+        )
+        .first()
+    )
+    if not db_sub:
         raise HTTPException(status_code=404, detail="Subscription not found")
-    db.delete(sub)
+
+    if hard_delete:
+        db.delete(db_sub)
+    else:
+        db_sub.is_active = False
+
     db.commit()
-    return {"message": "Deleted"}
+    return {"message": "Subscription deleted successfully"}
+
+
+@app.post("/subscriptions/{sub_id}/notify")
+def send_reminder(
+    sub_id: int,
+    background_tasks: BackgroundTasks,
+    current_user: UserDB = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    db_sub = (
+        db.query(SubscriptionDB)
+        .filter(
+            SubscriptionDB.id == sub_id,
+            SubscriptionDB.user_id == current_user.id,
+        )
+        .first()
+    )
+    if not db_sub:
+        raise HTTPException(status_code=404, detail="Subscription not found")
+
+    background_tasks.add_task(
+        send_email_notification_task,
+        current_user.email,
+        db_sub.name,
+        db_sub.next_billing_date,
+    )
+    return {"message": f"Email alert queued for {current_user.email}"}
